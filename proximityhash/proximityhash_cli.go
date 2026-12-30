@@ -37,7 +37,7 @@ func main() {
 
 	fmt.Println(flagLat, flagLon, flagRadius, flagPrecision, flagGeoraptor, flagGeoraptorMin, flagGeoraptorMax)
 	proximityhash.PanicIf(!validLongitude(flagLon), "lon need in [-180, 180]")
-	proximityhash.PanicIf(!validLongitude(flagLat), "lat need in [-90, 90]")
+	proximityhash.PanicIf(!validLatitude(flagLat), "lat need in [-90, 90]")
 	codes := proximityhash.CreateGeohash(flagLat, flagLon, flagRadius, uint(flagPrecision))
 	if !flagGeoraptor {
 		fmt.Println(strings.Join(codes, ","))
