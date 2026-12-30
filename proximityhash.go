@@ -7,77 +7,289 @@ import (
 	"github.com/mmcloughlin/geohash"
 )
 
-func inCircleCheck(latitude, longitude, centreLat, centreLon, radius float64) bool {
-	xDiff := longitude - centreLon
-	yDiff := latitude - centreLat
-
-	return math.Pow(xDiff, 2)+math.Pow(yDiff, 2) <= math.Pow(radius, 2)
-}
-
-func getCentroID(latitude, longitude, height, width float64) (float64, float64) {
-	return longitude + (width / 2), latitude + (height / 2)
-}
-
-func convertToLatLon(y float64, x float64, latitude float64, longitude float64) (float64, float64) {
-	rEarth := 6371000.0
-
-	latDiff := (y / rEarth) * (180 / math.Pi)
-	lonDiff := (x / rEarth) * (180 / math.Pi) / math.Cos(latitude*math.Pi/180)
-
-	finalLat := latitude + latDiff
-	finalLon := longitude + lonDiff
-
-	if finalLon > 180 {
-		finalLon = finalLon - 360
-	}
-	if finalLat < -180 {
-		finalLon = 360 + finalLon
-	}
-
-	return finalLat, finalLon
-}
-
-var (
-	gridWidth  = [12]float64{5009400.0, 1252300.0, 156500.0, 39100.0, 4900.0, 1200.0, 152.9, 38.2, 4.8, 1.2, 0.149, 0.0370}
-	gridHeight = [12]float64{4992600.0, 624100.0, 156000.0, 19500.0, 4900.0, 609.4, 152.4, 19.0, 4.8, 0.595, 0.149, 0.0199}
+const (
+	earthRadiusMeters = 6371000.0
+	degToRad          = math.Pi / 180.0
+	radToDeg          = 180.0 / math.Pi
 )
 
-// CreateGeohash Get the list of geohashed id(uint64) that approximate a circle
+func clampFloat64(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func normalizeLatLon(lat, lon float64) (float64, float64) {
+	lat = math.Mod(lat, 360.0)
+	if lat > 180.0 {
+		lat -= 360.0
+	} else if lat < -180.0 {
+		lat += 360.0
+	}
+	if lat > 90.0 {
+		lat = 180.0 - lat
+		lon += 180.0
+	} else if lat < -90.0 {
+		lat = -180.0 - lat
+		lon += 180.0
+	}
+
+	lon = math.Mod(lon+180.0, 360.0)
+	if lon < 0 {
+		lon += 360.0
+	}
+	lon -= 180.0
+	if lon >= 180.0 {
+		lon = -180.0
+	}
+	return lat, lon
+}
+
+func degToLatRad(latDeg float64) float64 {
+	if latDeg >= 90.0 {
+		return math.Pi / 2.0
+	}
+	if latDeg <= -90.0 {
+		return -math.Pi / 2.0
+	}
+	return latDeg * degToRad
+}
+
+func cosLatRad(latRad float64) float64 {
+	if latRad >= math.Pi/2.0 || latRad <= -math.Pi/2.0 {
+		return 0.0
+	}
+	return math.Cos(latRad)
+}
+
+func haversineWithLon(lat0Rad, cosLat0, latRad, sinHalfDLonSq float64) float64 {
+	s := math.Sin((latRad - lat0Rad) / 2.0)
+	return s*s + cosLat0*cosLatRad(latRad)*sinHalfDLonSq
+}
+
+func circLonDistDeg(a, b float64) float64 {
+	d := math.Abs(a - b)
+	if d > 180.0 {
+		return 360.0 - d
+	}
+	return d
+}
+
+// rowMaxDLonRad returns the maximum longitude half-width (in radians) at which
+// a circle of angular radius angRad centered at lat0Rad intersects [cMinLatRad, cMaxLatRad].
+func rowMaxDLonRad(lat0Rad, sinLat0, cosLat0, angRad, maxH, cMinLatRad, cMaxLatRad float64) (float64, bool) {
+	nearLat := clampFloat64(lat0Rad, cMinLatRad, cMaxLatRad)
+	sNear := math.Sin((nearLat - lat0Rad) / 2.0)
+	if sNear*sNear > maxH {
+		return 0, false
+	}
+	if angRad >= math.Pi || cosLat0 == 0 {
+		return math.Pi, true
+	}
+
+	hMaxAtLat := func(phi float64) float64 {
+		s := math.Sin((phi - lat0Rad) / 2.0)
+		num := maxH - s*s
+		if num < 0 {
+			return -1
+		}
+		cosPhi := cosLatRad(phi)
+		if cosPhi == 0 {
+			return 1
+		}
+		return num / (cosLat0 * cosPhi)
+	}
+
+	var hVal float64
+	if angRad >= math.Pi/2.0 {
+		hMin := hMaxAtLat(cMinLatRad)
+		hMax := hMaxAtLat(cMaxLatRad)
+		if hMin > hMax {
+			hVal = hMin
+		} else {
+			hVal = hMax
+		}
+	} else {
+		colat := math.Pi/2.0 - math.Abs(lat0Rad)
+		if colat <= angRad {
+			if lat0Rad >= 0 {
+				hVal = hMaxAtLat(cMaxLatRad)
+			} else {
+				hVal = hMaxAtLat(cMinLatRad)
+			}
+		} else {
+			prod := math.Sin(colat-angRad) * math.Sin(colat+angRad)
+			if prod < 0 {
+				prod = 0
+			}
+			latCrit := math.Atan2(math.Abs(sinLat0), math.Sqrt(prod))
+			if lat0Rad < 0 {
+				latCrit = -latCrit
+			}
+			phiOpt := clampFloat64(latCrit, cMinLatRad, cMaxLatRad)
+			hVal = hMaxAtLat(phiOpt)
+		}
+	}
+
+	if hVal >= 1.0 {
+		return math.Pi, true
+	}
+	if hVal <= 0.0 {
+		return 0.0, true
+	}
+	return 2.0 * math.Asin(math.Sqrt(hVal)), true
+}
+
+// cellMinHaversine returns the minimum spherical haversine value sin^2(d/(2R))
+// between (lat0Rad, lon0Deg) and the cell [cMinLatRad, cMaxLatRad] x [cMinLonDeg, cMaxLonDeg].
+func cellMinHaversine(lat0Rad, sinLat0, cosLat0, lon0Deg, cMinLatRad, cMaxLatRad, cMinLonDeg, cMaxLonDeg float64) float64 {
+	var dLonDeg float64
+	if lon0Deg < cMinLonDeg || lon0Deg > cMaxLonDeg {
+		dMin := circLonDistDeg(lon0Deg, cMinLonDeg)
+		dMax := circLonDistDeg(lon0Deg, cMaxLonDeg)
+		if dMin < dMax {
+			dLonDeg = dMin
+		} else {
+			dLonDeg = dMax
+		}
+	}
+
+	if dLonDeg == 0 {
+		nearLat := clampFloat64(lat0Rad, cMinLatRad, cMaxLatRad)
+		s := math.Sin((nearLat - lat0Rad) / 2.0)
+		return s * s
+	}
+
+	dLonRad := dLonDeg * degToRad
+	sinHalfDLon := math.Sin(dLonRad / 2.0)
+	sinHalfDLonSq := sinHalfDLon * sinHalfDLon
+
+	if dLonDeg < 90.0 {
+		latStar := math.Atan2(sinLat0, cosLat0*math.Cos(dLonRad))
+		nearLat := clampFloat64(latStar, cMinLatRad, cMaxLatRad)
+		return haversineWithLon(lat0Rad, cosLat0, nearLat, sinHalfDLonSq)
+	}
+
+	hMin := haversineWithLon(lat0Rad, cosLat0, cMinLatRad, sinHalfDLonSq)
+	hMax := haversineWithLon(lat0Rad, cosLat0, cMaxLatRad, sinHalfDLonSq)
+	if hMin < hMax {
+		return hMin
+	}
+	return hMax
+}
+
+func spreadBits(x uint32) uint64 {
+	X := uint64(x)
+	X = (X | (X << 16)) & 0x0000ffff0000ffff
+	X = (X | (X << 8)) & 0x00ff00ff00ff00ff
+	X = (X | (X << 4)) & 0x0f0f0f0f0f0f0f0f
+	X = (X | (X << 2)) & 0x3333333333333333
+	X = (X | (X << 1)) & 0x5555555555555555
+	return X
+}
+
+// CreateGeohash returns the deduplicated list of geohash codes that intersect
+// the circle centered at (latitude, longitude) with the given radius in meters.
 func CreateGeohash(latitude, longitude, radius float64, precision uint) []string {
 	if precision > 12 || precision == 0 {
 		panic(fmt.Errorf("invalid precision:%d", precision))
 	}
+	if radius <= 0 || math.IsNaN(latitude) || math.IsNaN(longitude) || math.IsNaN(radius) ||
+		math.IsInf(latitude, 0) || math.IsInf(longitude, 0) || math.IsInf(radius, 0) {
+		return nil
+	}
+
+	latitude, longitude = normalizeLatLon(latitude, longitude)
+
+	bits := 5 * precision
+	latBits := bits / 2
+	lngBits := bits - latBits
+	numRows := int64(1) << latBits
+	numCols := int64(1) << lngBits
+	latStep := math.Ldexp(180.0, -int(latBits))
+	lonStep := math.Ldexp(360.0, -int(lngBits))
+
+	angRad := radius / earthRadiusMeters
+	if angRad > math.Pi {
+		angRad = math.Pi
+	}
+	angDeg := angRad * radToDeg
+
+	lat0Rad := degToLatRad(latitude)
+	sinLat0 := math.Sin(lat0Rad)
+	cosLat0 := cosLatRad(lat0Rad)
+	sinHalfAng := math.Sin(angRad / 2.0)
+	maxH := sinHalfAng * sinHalfAng
+
+	minLat := latitude - angDeg
+	if minLat < -90.0 {
+		minLat = -90.0
+	}
+	maxLat := latitude + angDeg
+	if maxLat > 90.0 {
+		maxLat = 90.0
+	}
+
+	rowMin := int64(math.Floor((minLat+90.0)/latStep)) - 1
+	if rowMin < 0 {
+		rowMin = 0
+	}
+	rowMax := int64(math.Floor((maxLat+90.0)/latStep)) + 1
+	if rowMax >= numRows {
+		rowMax = numRows - 1
+	}
+
+	latShift := uint(32 - latBits)
+	lngShift := uint(32 - lngBits)
+	hashShift := uint(64 - bits)
 
 	geohashes := make([]string, 0, 128)
+	for row := rowMin; row <= rowMax; row++ {
+		cMinLat := -90.0 + float64(row)*latStep
+		cMaxLat := cMinLat + latStep
+		if row == numRows-1 {
+			cMaxLat = 90.0
+		}
+		cMinLatRad := degToLatRad(cMinLat)
+		cMaxLatRad := degToLatRad(cMaxLat)
 
-	height := (gridHeight[precision-1]) / 2
-	width := (gridWidth[precision-1]) / 2
+		dLonRad, ok := rowMaxDLonRad(lat0Rad, sinLat0, cosLat0, angRad, maxH, cMinLatRad, cMaxLatRad)
+		if !ok {
+			continue
+		}
 
-	latMoves := int(math.Ceil(radius / height))
-	lonMoves := int(math.Ceil(radius / width))
+		var colStart, colEnd int64
+		if dLonRad >= math.Pi {
+			colStart = 0
+			colEnd = numCols - 1
+		} else {
+			dLonDeg := dLonRad * radToDeg
+			colStart = int64(math.Floor((longitude-dLonDeg+180.0)/lonStep)) - 1
+			colEnd = int64(math.Floor((longitude+dLonDeg+180.0)/lonStep)) + 1
+			if colEnd-colStart+1 >= numCols {
+				colStart = 0
+				colEnd = numCols - 1
+			}
+		}
 
-	for i := 0; i < latMoves; i++ {
-
-		tempLat := height * float64(i)
-		for j := 0; j < lonMoves; j++ {
-
-			tempLon := width * float64(j)
-			if inCircleCheck(tempLat, tempLon, 0, 0, radius) {
-				var lat, lon float64
-				xCen, yCen := getCentroID(tempLat, tempLon, height, width)
-
-				lat, lon = convertToLatLon(yCen, xCen, latitude, longitude)
-				geohashes = append(geohashes, geohash.EncodeWithPrecision(lat, lon, precision))
-
-				lat, lon = convertToLatLon(-yCen, xCen, latitude, longitude)
-
-				geohashes = append(geohashes, geohash.EncodeWithPrecision(lat, lon, precision))
-
-				lat, lon = convertToLatLon(yCen, -xCen, latitude, longitude)
-				geohashes = append(geohashes, geohash.EncodeWithPrecision(lat, lon, precision))
-
-				lat, lon = convertToLatLon(-yCen, -xCen, latitude, longitude)
-				geohashes = append(geohashes, geohash.EncodeWithPrecision(lat, lon, precision))
+		spreadLat := spreadBits(uint32(row) << latShift)
+		for c := colStart; c <= colEnd; c++ {
+			col := c % numCols
+			if col < 0 {
+				col += numCols
+			}
+			cMinLon := -180.0 + float64(col)*lonStep
+			cMaxLon := cMinLon + lonStep
+			if col == numCols-1 {
+				cMaxLon = 180.0
+			}
+			if cellMinHaversine(lat0Rad, sinLat0, cosLat0, longitude, cMinLatRad, cMaxLatRad, cMinLon, cMaxLon) <= maxH {
+				inthash := (spreadLat | (spreadBits(uint32(col)<<lngShift) << 1)) >> hashShift
+				geohashes = append(geohashes, geohash.ConvertIntToString(inthash, precision))
 			}
 		}
 	}
